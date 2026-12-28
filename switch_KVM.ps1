@@ -1,19 +1,20 @@
 <#
 .SYNOPSIS
     Switches monitor input sources via DDC/CI (VCP Code 0x60) for KVM setups.
+    Automatically detects active external monitors whether the laptop lid is open or closed.
 
 .USAGE
-    Switch using a decimal or hex input code (defaults to MonitorIndex 0):
+    Switch all active external monitors using a decimal or hex input code (auto-detects monitor):
         .\switch_KVM.ps1 27
         .\switch_KVM.ps1 0x1B
 
-    Specify a different monitor index (if using multiple active screens):
+    Specify a specific monitor index manually (optional):
         .\switch_KVM.ps1 27 -MonitorIndex 1
 
     List detected monitors and their index numbers:
         .\switch_KVM.ps1 -List
 
-    Check the currently active input code on a monitor:
+    Check the currently active input code on detected monitors:
         .\switch_KVM.ps1 -Test
         .\switch_KVM.ps1 -Test -MonitorIndex 0
 
@@ -36,7 +37,7 @@ param(
     [uint32]$InputCode,
 
     [Parameter(Mandatory=$false)]
-    [int]$MonitorIndex = 0,
+    [int]$MonitorIndex = -1, # -1 = Auto-detect all external DDC/CI monitors
 
     [switch]$List,
     [switch]$Test
@@ -51,7 +52,7 @@ public class DdcCiBlockedException : Exception {
     public DdcCiBlockedException(string message) : base(message) {}
 }
 
-public class MonitorKvm {
+public class MonitorKvmV2 {
     private const int ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND = -1071241847; // 0xC0262589
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
@@ -106,80 +107,116 @@ public class MonitorKvm {
             GetNumberOfPhysicalMonitorsFromHMONITOR(hMonitors[i], ref count);
             PHYSICAL_MONITOR[] pMons = new PHYSICAL_MONITOR[count];
             if (GetPhysicalMonitorsFromHMONITOR(hMonitors[i], count, pMons)) {
-                Console.WriteLine(string.Format("Index {0}: {1}", i, pMons[0].szPhysicalMonitorDescription));
+                uint current = 0, max = 0;
+                bool canRead = GetVCPFeatureAndVCPFeatureReply(pMons[0].hPhysicalMonitor, 0x60, IntPtr.Zero, ref current, ref max);
+                string status = canRead ? string.Format("DDC/CI Ready - Input: 0x{0:X2} / {0}", current) : "Internal Panel or DDC/CI Read Blocked";
+                Console.WriteLine(string.Format("Index {0}: {1} [{2}]", i, pMons[0].szPhysicalMonitorDescription, status));
                 DestroyPhysicalMonitors(count, pMons);
             }
         }
     }
 
-    public static uint GetInputSource(int monitorIndex) {
+    public static void TestMonitors(int monitorIndex) {
         var hMonitors = GetHMonitors();
-        if (monitorIndex < 0 || monitorIndex >= hMonitors.Count) {
+        if (hMonitors.Count == 0) {
+            throw new Exception("No active monitors detected.");
+        }
+        if (monitorIndex != -1 && (monitorIndex < 0 || monitorIndex >= hMonitors.Count)) {
             throw new ArgumentOutOfRangeException("MonitorIndex", string.Format("Monitor index {0} is out of range (0 to {1} available).", monitorIndex, hMonitors.Count - 1));
         }
 
-        uint count = 0;
-        GetNumberOfPhysicalMonitorsFromHMONITOR(hMonitors[monitorIndex], ref count);
-        PHYSICAL_MONITOR[] pMons = new PHYSICAL_MONITOR[count];
-        GetPhysicalMonitorsFromHMONITOR(hMonitors[monitorIndex], count, pMons);
+        int successCount = 0;
+        int lastError = 0;
 
-        try {
-            uint current = 0, max = 0;
-            if (!GetVCPFeatureAndVCPFeatureReply(pMons[0].hPhysicalMonitor, 0x60, IntPtr.Zero, ref current, ref max)) {
-                int err = Marshal.GetLastWin32Error();
-                if (err == ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND) {
-                    throw new DdcCiBlockedException("Monitor or KVM rejected reading VCP 0x60 (0xC0262589). Read-back may be blocked by firmware or a dock/KVM. Try sending the switch code directly.");
+        for (int i = 0; i < hMonitors.Count; i++) {
+            if (monitorIndex != -1 && i != monitorIndex) continue;
+
+            uint count = 0;
+            if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMonitors[i], ref count) || count == 0) continue;
+
+            PHYSICAL_MONITOR[] pMons = new PHYSICAL_MONITOR[count];
+            if (!GetPhysicalMonitorsFromHMONITOR(hMonitors[i], count, pMons)) continue;
+
+            try {
+                uint current = 0, max = 0;
+                if (GetVCPFeatureAndVCPFeatureReply(pMons[0].hPhysicalMonitor, 0x60, IntPtr.Zero, ref current, ref max)) {
+                    Console.WriteLine(string.Format("Current Input Code on Monitor {0} ({1}): 0x{2:X2} (Decimal: {2})", i, pMons[0].szPhysicalMonitorDescription, current));
+                    successCount++;
+                } else {
+                    lastError = Marshal.GetLastWin32Error();
                 }
-                throw new Exception(string.Format("GetVCPFeature failed. Win32 Error: {0} (0x{0:X8})", err));
+            } finally {
+                DestroyPhysicalMonitors(count, pMons);
             }
-            return current;
-        } finally {
-            DestroyPhysicalMonitors(count, pMons);
+        }
+
+        if (successCount == 0) {
+            if (lastError == ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND) {
+                throw new DdcCiBlockedException("Monitor or KVM rejected reading VCP 0x60 (0xC0262589). Read-back may be blocked by firmware or a dock/KVM. Try sending the switch code directly.");
+            }
+            throw new Exception(string.Format("GetVCPFeature failed on all targeted monitors. Last Win32 Error: {0} (0x{0:X8})", lastError));
         }
     }
 
-    public static void SetInputSource(int monitorIndex, uint inputValue) {
+    public static int SetInputSource(int monitorIndex, uint inputValue) {
         var hMonitors = GetHMonitors();
-        if (monitorIndex < 0 || monitorIndex >= hMonitors.Count) {
+        if (hMonitors.Count == 0) {
+            throw new Exception("No active monitors detected.");
+        }
+        if (monitorIndex != -1 && (monitorIndex < 0 || monitorIndex >= hMonitors.Count)) {
             throw new ArgumentOutOfRangeException("MonitorIndex", string.Format("Monitor index {0} is out of range (0 to {1} available).", monitorIndex, hMonitors.Count - 1));
         }
 
-        uint count = 0;
-        GetNumberOfPhysicalMonitorsFromHMONITOR(hMonitors[monitorIndex], ref count);
-        PHYSICAL_MONITOR[] pMons = new PHYSICAL_MONITOR[count];
-        GetPhysicalMonitorsFromHMONITOR(hMonitors[monitorIndex], count, pMons);
+        int switchedCount = 0;
+        int lastError = 0;
 
-        try {
-            if (!SetVCPFeature(pMons[0].hPhysicalMonitor, 0x60, inputValue)) {
-                int err = Marshal.GetLastWin32Error();
-                if (err == ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND) {
-                    throw new DdcCiBlockedException("Monitor or KVM rejected switching input (0xC0262589). Verify DDC/CI is enabled in the monitor OSD or check if your KVM blocks I2C commands.");
+        for (int i = 0; i < hMonitors.Count; i++) {
+            if (monitorIndex != -1 && i != monitorIndex) continue;
+
+            uint count = 0;
+            if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMonitors[i], ref count) || count == 0) continue;
+
+            PHYSICAL_MONITOR[] pMons = new PHYSICAL_MONITOR[count];
+            if (!GetPhysicalMonitorsFromHMONITOR(hMonitors[i], count, pMons)) continue;
+
+            try {
+                if (SetVCPFeature(pMons[0].hPhysicalMonitor, 0x60, inputValue)) {
+                    switchedCount++;
+                } else {
+                    lastError = Marshal.GetLastWin32Error();
                 }
-                throw new Exception(string.Format("SetVCPFeature failed. Win32 Error: {0} (0x{0:X8})", err));
+            } finally {
+                DestroyPhysicalMonitors(count, pMons);
             }
-        } finally {
-            DestroyPhysicalMonitors(count, pMons);
         }
+
+        if (switchedCount == 0) {
+            if (lastError == ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND) {
+                throw new DdcCiBlockedException("Monitor or KVM rejected switching input (0xC0262589). Verify DDC/CI is enabled in the monitor OSD or check if your KVM blocks I2C commands.");
+            }
+            throw new Exception(string.Format("SetVCPFeature failed on all targeted monitors. Last Win32 Error: {0} (0x{0:X8})", lastError));
+        }
+
+        return switchedCount;
     }
 }
 "@
 
 # Avoid recompiling if the type is already loaded in the current PowerShell session
-if (-not ([System.Management.Automation.PSTypeName]'MonitorKvm').Type) {
+if (-not ([System.Management.Automation.PSTypeName]'MonitorKvmV2').Type) {
     Add-Type -TypeDefinition $DdcCiCode -Language CSharp
 }
 
 try {
     if ($List) {
-        [MonitorKvm]::ListMonitors()
+        [MonitorKvmV2]::ListMonitors()
     }
     elseif ($Test) {
-        $current = [MonitorKvm]::GetInputSource($MonitorIndex)
-        Write-Host "Current Input Code on Monitor $MonitorIndex : 0x$($current.ToString('X2')) (Decimal: $current)" -ForegroundColor Cyan
+        [MonitorKvmV2]::TestMonitors($MonitorIndex)
     }
     elseif ($PSBoundParameters.ContainsKey('InputCode')) {
-        [MonitorKvm]::SetInputSource($MonitorIndex, $InputCode)
-        Write-Host "Successfully sent 0x$($InputCode.ToString('X2')) (Decimal: $InputCode) to monitor $MonitorIndex." -ForegroundColor Green
+        $count = [MonitorKvmV2]::SetInputSource($MonitorIndex, $InputCode)
+        Write-Host "Successfully sent 0x$($InputCode.ToString('X2')) (Decimal: $InputCode) to $count monitor(s)." -ForegroundColor Green
     }
     else {
         Write-Warning "Please provide an InputCode (e.g., .\switch_KVM.ps1 27), or use -List or -Test."
