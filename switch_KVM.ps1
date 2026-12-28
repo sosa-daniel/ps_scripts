@@ -34,7 +34,7 @@
 .HOW TO SET UP A WINDOWS CTRL + ALT + P SHORTCUT
     1. Right-click an empty space on your Desktop, hover over New, and click Shortcut.
     2. In the location box, paste this exact command:
-       powershell.exe -ExecutionPolicy Bypass -WindowStyle Hidden -File "%UserProfile%\tools\switch_KVM.ps1" 27
+       powershell -NoProfile -ExecutionPolicy Bypass -File "$env:UserProfile\tools\switch_KVM.ps1" 27
     3. Click Next, name the shortcut "Switch KVM", and click Finish.
     4. Right-click the new "Switch KVM" shortcut on your Desktop and click Properties.
     5. Click inside the "Shortcut key" box, press P (Windows automatically fills in Ctrl + Alt + P), and click OK.
