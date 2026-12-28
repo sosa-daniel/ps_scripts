@@ -30,6 +30,17 @@
     HDMI-1           | 0x11 | 17
     HDMI-2           | 0x12 | 18
     USB-C (Common)   | 0x1B | 27
+
+.HOW TO SET UP A WINDOWS CTRL + ALT + P SHORTCUT
+    1. Right-click an empty space on your Desktop, hover over New, and click Shortcut.
+    2. In the location box, paste this exact command:
+       powershell.exe -ExecutionPolicy Bypass -WindowStyle Hidden -File "%UserProfile%\tools\switch_KVM.ps1" 27
+    3. Click Next, name the shortcut "Switch KVM", and click Finish.
+    4. Right-click the new "Switch KVM" shortcut on your Desktop and click Properties.
+    5. Click inside the "Shortcut key" box, press P (Windows automatically fills in Ctrl + Alt + P), and click OK.
+    * Note: Keep the shortcut on your Desktop or in "%AppData%\Microsoft\Windows\Start Menu\Programs"
+      so Windows listens for the Ctrl + Alt + P key combination globally.
+
 #>
 
 param(
